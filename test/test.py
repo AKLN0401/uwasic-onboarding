@@ -166,23 +166,37 @@ async def setup_pwm(dut, duty):
     await send_spi_transaction(dut, 1, 0x02, 0x01)
     await send_spi_transaction(dut, 1, 0x04, duty)
 
-async def wait_for_level(dut, level, timeout_ns):
-    """Return the time (ns) uo_out[0] reaches level, or None on timeout."""
+def out_bit(dut, bit):
+    """Bit of the 16-bit output {uio_out, uo_out}."""
+    return (((int(dut.uio_out.value) << 8) | int(dut.uo_out.value)) >> bit) & 1
+
+async def wait_for_level(dut, level, timeout_ns, bit=0):
+    """Return the time (ns) the output bit reaches level, or None on timeout."""
     start = cocotb.utils.get_sim_time(units="ns")
-    while int(dut.uo_out.value) & 1 != level:
+    while out_bit(dut, bit) != level:
         await RisingEdge(dut.clk)
         if cocotb.utils.get_sim_time(units="ns") - start > timeout_ns:
             return None
     return cocotb.utils.get_sim_time(units="ns")
 
-async def wait_for_edge(dut, rising, timeout_ns):
-    t = await wait_for_level(dut, 0 if rising else 1, timeout_ns)
+async def wait_for_edge(dut, rising, timeout_ns, bit=0):
+    t = await wait_for_level(dut, 0 if rising else 1, timeout_ns, bit)
     if t is None:
         return None
-    return await wait_for_level(dut, 1 if rising else 0, timeout_ns)
+    return await wait_for_level(dut, 1 if rising else 0, timeout_ns, bit)
 
 # Long enough to cover several 3 kHz periods (333 us each)
 EDGE_TIMEOUT_NS = 1_000_000
+
+async def measure_duty(dut, bit=0):
+    """Duty cycle in percent over one period; 0 or 100 if the output never toggles."""
+    t_rise = await wait_for_edge(dut, True, EDGE_TIMEOUT_NS, bit)
+    if t_rise is None:
+        return 100.0 * out_bit(dut, bit)
+    t_fall = await wait_for_edge(dut, False, EDGE_TIMEOUT_NS, bit)
+    t_next = await wait_for_edge(dut, True, EDGE_TIMEOUT_NS, bit)
+    assert None not in (t_fall, t_next), "Output stopped toggling mid-period"
+    return 100 * (t_fall - t_rise) / (t_next - t_rise)
 
 @cocotb.test()
 async def test_pwm_freq(dut):
@@ -201,20 +215,27 @@ async def test_pwm_freq(dut):
 @cocotb.test()
 async def test_pwm_duty(dut):
     await setup_pwm(dut, 0x00)
-    assert await wait_for_edge(dut, True, EDGE_TIMEOUT_NS) is None, "0% duty: output went high"
-    assert int(dut.uo_out.value) & 1 == 0, "0% duty: output not low"
-
-    await send_spi_transaction(dut, 1, 0x04, 0xFF)
-    assert await wait_for_edge(dut, False, EDGE_TIMEOUT_NS) is None, "100% duty: output went low"
-    assert int(dut.uo_out.value) & 1 == 1, "100% duty: output not high"
-
-    await send_spi_transaction(dut, 1, 0x04, 0x80)
-    t_rise = await wait_for_edge(dut, True, EDGE_TIMEOUT_NS)
-    t_fall = await wait_for_edge(dut, False, EDGE_TIMEOUT_NS)
-    t_next = await wait_for_edge(dut, True, EDGE_TIMEOUT_NS)
-    assert None not in (t_rise, t_fall, t_next), "50% duty: output never toggled"
-
-    duty = 100 * (t_fall - t_rise) / (t_next - t_rise)
-    dut._log.info(f"PWM duty cycle: {duty:.2f}%")
-    assert 49 <= duty <= 51, f"Expected 50% +/- 1%, got {duty:.2f}%"
+    for value in [0x00, 0x01] + list(range(0x10, 0x100, 0x10)) + [0xFE, 0xFF]:
+        await send_spi_transaction(dut, 1, 0x04, value)
+        expected = 100.0 if value == 0xFF else 100 * value / 256
+        duty = await measure_duty(dut)
+        dut._log.info(f"Duty 0x{value:02X}: expected {expected:.2f}%, got {duty:.2f}%")
+        assert abs(duty - expected) <= 1, f"Duty 0x{value:02X}: expected {expected:.2f}% +/- 1%, got {duty:.2f}%"
     dut._log.info("PWM Duty Cycle test completed successfully")
+
+
+@cocotb.test()
+async def test_pwm_enable_interaction(dut):
+    await reset_dut(dut)
+    await send_spi_transaction(dut, 1, 0x04, 0x80)
+    # (output enable, PWM enable) -> expected duty: output enable takes precedence
+    cases = [(0, 0, 0.0), (0, 1, 0.0), (1, 0, 100.0), (1, 1, 50.0)]
+    for out_en, pwm_en, expected in cases:
+        await send_spi_transaction(dut, 1, 0x00, out_en)
+        await send_spi_transaction(dut, 1, 0x01, out_en)
+        await send_spi_transaction(dut, 1, 0x02, pwm_en)
+        await send_spi_transaction(dut, 1, 0x03, pwm_en)
+        for bit in (0, 8):
+            duty = await measure_duty(dut, bit)
+            assert abs(duty - expected) <= 1, f"out_en={out_en} pwm_en={pwm_en} bit {bit}: expected {expected}%, got {duty:.2f}%"
+    dut._log.info("PWM enable interaction test completed successfully")
